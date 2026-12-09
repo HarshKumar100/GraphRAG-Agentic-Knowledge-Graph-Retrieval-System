@@ -45,7 +45,7 @@ User Question
 ┌─────────────────────────────────────┐
 │  TIER 1: GraphRAG Document Search   │
 │  FAISS vector search +              │
-│  NetworkX / FalkorDB graph BFS      │
+│  FalkorDB graph BFS                 │
 └─────────────┬───────────────────────┘
               │  Context found?
         YES ──┘  → LLM generates answer from document context
@@ -93,16 +93,27 @@ def route_after_llm(state) -> str:
 The LLM signals uncertainty by using phrases like *"I don't have current information"*, *"my knowledge cutoff"*, or *"real-time data"* — which the system detects to trigger web search.
 
 This is a **deterministic graph routing** pattern — more reliable than a ReAct agent because:
+
 - Always predictable (RAG → LLM → Web, in that order)
 - No extra LLM calls just for routing
 - No infinite loop risk
 - Easy to debug
 
+### Why FalkorDB?
+
+FalkorDB is used as the primary Knowledge Graph store for this project:
+
+- **Graph is persistent** — no rebuild after server restart, the graph stays saved in FalkorDB
+- **Cypher queries make traversal fast** — even on large, multi-page documents, 2-hop traversal stays fast
+- **System scales easily** — built for real-world, multi-page PDFs, not just small demos
+- **Relationships are first-class** — we do not just store chunks, we store how entities are connected
+- **No in-memory rebuild** — FAISS + Knowledge Graph are rebuilt from Cloudinary on startup, but FalkorDB graph persists separately
+
 ### Storage Architecture
 
 ```
 PDF Files       → Cloudinary (persistent cloud, survives server restarts)
-Knowledge Graph → NetworkX in-memory (FalkorDB cloud when available)
+Knowledge Graph → FalkorDB (persistent graph store)
 Vector Store    → FAISS (rebuilt from Cloudinary on startup)
 Chat History    → SQLite (graphrag_chatbot_data.db)
 LangGraph State → SQLite checkpointer (graphrag_chatbot.db)
@@ -156,7 +167,7 @@ GraphRAG Agentic Knowledge Graph Retrieval System/
 | **LLM Fallback** | Groq `openai/gpt-oss-20b` | Auto-fallback if primary is rate-limited |
 | **Embeddings** | `sentence-transformers/all-MiniLM-L6-v2` | Runs locally, no API key needed |
 | **Vector Search** | FAISS (`faiss-cpu`) | In-memory, rebuilt on startup |
-| **Knowledge Graph** | NetworkX (in-memory) | FalkorDB cloud as optional upgrade |
+| **Knowledge Graph** | FalkorDB | Persistent graph store, Cypher queries |
 | **PDF Storage** | Cloudinary | Persistent, survives restarts |
 | **Agent Framework** | LangGraph StateGraph | 4 nodes + conditional edges |
 | **Chat Persistence** | SQLite | Custom DB + LangGraph checkpointer |
@@ -175,8 +186,6 @@ GraphRAG Agentic Knowledge Graph Retrieval System/
 - **Node.js 18+**
 - A **Groq API key** — free at [console.groq.com](https://console.groq.com)
 - A **Cloudinary account** — free tier works — [cloudinary.com](https://cloudinary.com)
-
-> ⚠️ **FalkorDB is optional.** The system automatically falls back to NetworkX in-memory graphs if FalkorDB is unreachable. Everything still works.
 
 ---
 
@@ -206,24 +215,24 @@ pip install -r requirements.txt
 Create or edit the `.env` file in the project root:
 
 ```env
-# ── Groq LLM (Required) ──────────────────────────────────────────────────────
+# ── Groq LLM (Required) ────────────────────────────────────────────────────
 GROQ_API_KEY=your_groq_api_key_here
 
-# ── HuggingFace (for embeddings metadata — not used for inference) ────────────
+# ── HuggingFace (for embeddings metadata — not used for inference) ─────────
 HUGGINGFACEHUB_API_TOKEN=your_hf_token_here
 HF_TOKEN=your_hf_token_here
 
-# ── Cloudinary PDF Storage (Required for persistence) ────────────────────────
+# ── Cloudinary PDF Storage (Required for persistence) ──────────────────────
 CLOUDINARY_CLOUD_NAME=your_cloud_name
 CLOUDINARY_API_KEY=your_cloudinary_api_key
 CLOUDINARY_API_SECRET=your_cloudinary_api_secret
 
-# ── FalkorDB (Optional — NetworkX fallback used if unavailable) ──────────────
-FALKORDB_HOST=localhost
+# ── FalkorDB (Required) ────────────────────────────────────────────────────
+FALKORDB_HOST=your_falkordb_host
 FALKORDB_PORT=6379
 FALKORDB_USERNAME=
-FALKORDB_PASSWORD=
-FALKORDB_SSL=false
+FALKORDB_PASSWORD=your_falkordb_password
+FALKORDB_SSL=true
 ```
 
 > **Get Groq API key:** Go to [console.groq.com](https://console.groq.com) → API Keys → Create key (free)
@@ -233,13 +242,10 @@ FALKORDB_SSL=false
 
 ### Step 3 — Start the Backend
 
-Open **Terminal 1** in the project root:
+Open **Terminal 1** and run these exact commands:
 
 ```powershell
-# Make sure venv is activated
-.\venv\Scripts\Activate
-
-# Start FastAPI server
+cd "c:\Users\hk102\OneDrive\Desktop\GraphRAG Agentic Knowledge Graph Retrieval System"
 .\venv\Scripts\python.exe backend/api_server.py
 ```
 
@@ -249,7 +255,7 @@ Open **Terminal 1** in the project root:
 [GraphRAGEngine] Loading sentence-transformers embeddings...
 [GraphRAGEngine] Embeddings ready.
 [Cloudinary] Configured for cloud: your_cloud_name
-[FalkorDB] Using NetworkX in-memory fallback.
+[FalkorDB] Connected.
 [Cloudinary] No previously uploaded PDFs found. Starting fresh.
 [LangGraph] SQLite checkpointer: ...graphrag_chatbot.db
 [LangGraph] 3-Tier Agent graph compiled ✅
@@ -260,19 +266,47 @@ INFO:     Uvicorn running on http://0.0.0.0:8000
 Backend is live at: **`http://localhost:8000`**
 Swagger API docs: **`http://localhost:8000/docs`**
 
+> ⚠️ **Always use `.\venv\Scripts\python.exe`** — not plain `python`. Plain `python` may point to the wrong Python version and break AI libraries.
+
 ---
 
 ### Step 4 — Start the Frontend
 
-Open **Terminal 2**:
+Open **Terminal 2** (keep Terminal 1 running) and run:
 
 ```powershell
-cd frontend
-npm install
+cd "c:\Users\hk102\OneDrive\Desktop\GraphRAG Agentic Knowledge Graph Retrieval System\frontend"
 npm run dev
 ```
 
+> Run `npm install` first if you haven't installed dependencies yet:
+> ```powershell
+> cd "c:\Users\hk102\OneDrive\Desktop\GraphRAG Agentic Knowledge Graph Retrieval System\frontend"
+> npm install
+> npm run dev
+> ```
+
 Frontend is live at: **`http://localhost:5173`**
+
+> ⚠️ **Start the backend first**, then the frontend. If the backend is not running, API calls will fail.
+
+---
+
+### ✅ Quick Start Summary (copy-paste ready)
+
+**Terminal 1 — Backend:**
+```powershell
+cd "c:\Users\hk102\OneDrive\Desktop\GraphRAG Agentic Knowledge Graph Retrieval System"
+.\venv\Scripts\python.exe backend/api_server.py
+```
+
+**Terminal 2 — Frontend:**
+```powershell
+cd "c:\Users\hk102\OneDrive\Desktop\GraphRAG Agentic Knowledge Graph Retrieval System\frontend"
+npm run dev
+```
+
+**Then open in browser:** `http://localhost:5173`
 
 ---
 
@@ -284,7 +318,7 @@ Frontend is live at: **`http://localhost:5173`**
    - PDF is uploaded to Cloudinary ✅
    - Entities and relationships extracted via Groq LLM ✅
    - FAISS vector index built ✅
-   - Knowledge Graph (NetworkX) populated ✅
+   - Knowledge Graph (FalkorDB) populated ✅
 4. **Ask questions** in the chat:
    - Questions about the PDF → answered from document (Tier 1)
    - General knowledge questions → answered by LLM (Tier 2)
@@ -321,7 +355,7 @@ Frontend is live at: **`http://localhost:5173`**
 | Groq returns empty answer | Already fixed — `max_tokens=2048` handles reasoning model token budget |
 | DuckDuckGo not working | Already fixed — uses `primp.Client()` via DDG Lite HTML (no impersonation) |
 | DNS resolution fails | Already fixed — `dns_patch.py` uses Cloudflare DoH (1.1.1.1) |
-| FalkorDB connection error | Normal — NetworkX fallback is active, everything still works |
+| FalkorDB connection error | Check FalkorDB credentials in `.env` |
 | PDF upload fails | Check Cloudinary credentials in `.env` |
 | Chat returns "failed" | Restart backend — check terminal for error details |
 | Frontend blank page | Ensure backend is running on port 8000 before starting frontend |
@@ -342,6 +376,7 @@ A **ReAct Agent** lets the LLM dynamically choose which tool to call. We chose *
 ### Why Groq instead of HuggingFace?
 
 HuggingFace Inference API (`api-inference.huggingface.co`) requires network access that may be blocked by ISPs. Groq provides:
+
 - Faster inference (specialized hardware)
 - OpenAI-compatible API (simple `requests` call)
 - Free tier available
@@ -358,6 +393,7 @@ On some networks, DNS resolvers block external hostnames like `api.groq.com`. Th
 ### Why SQLite for Persistence?
 
 Two SQLite databases:
+
 - `graphrag_chatbot_data.db` — custom tables for `threads` and `messages` (chat history)
 - `graphrag_chatbot.db` — LangGraph checkpointer (agent state per thread)
 
@@ -399,10 +435,10 @@ AgentState (shared TypedDict):
 | `CLOUDINARY_API_KEY` | ✅ Yes | Cloudinary API key |
 | `CLOUDINARY_API_SECRET` | ✅ Yes | Cloudinary API secret |
 | `HUGGINGFACEHUB_API_TOKEN` | Optional | HF token (not used for inference) |
-| `FALKORDB_HOST` | Optional | FalkorDB host (default: localhost) |
-| `FALKORDB_PORT` | Optional | FalkorDB port (default: 6379) |
-| `FALKORDB_PASSWORD` | Optional | FalkorDB password |
-| `FALKORDB_SSL` | Optional | Use SSL for FalkorDB (true/false) |
+| `FALKORDB_HOST` | ✅ Yes | FalkorDB host |
+| `FALKORDB_PORT` | ✅ Yes | FalkorDB port (default: 6379) |
+| `FALKORDB_PASSWORD` | ✅ Yes | FalkorDB password |
+| `FALKORDB_SSL` | ✅ Yes | Use SSL for FalkorDB (true/false) |
 
 ---
 

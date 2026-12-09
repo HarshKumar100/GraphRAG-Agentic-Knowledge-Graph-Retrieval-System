@@ -39,20 +39,25 @@ export default function App() {
       try {
         const data = await getThreads();
         const threadList = data.threads || [];
-        if (threadList.length > 0) {
-          setThreads(threadList);
-          setCurrentThreadId(threadList[0]);
+        const threadsMeta = data.threads_meta || [];
+        // Build {id, name} map
+        const metaMap = {};
+        threadsMeta.forEach(t => { metaMap[t.thread_id] = t.name || t.thread_id; });
+        const threadObjs = threadList.map(id => ({ id, name: metaMap[id] || id }));
+
+        if (threadObjs.length > 0) {
+          setThreads(threadObjs);
+          setCurrentThreadId(threadObjs[0].id);
         } else {
           const newThread = await createNewThread();
-          setThreads([newThread.thread_id]);
+          setThreads([{ id: newThread.thread_id, name: 'New Chat' }]);
           setCurrentThreadId(newThread.thread_id);
         }
       } catch (err) {
         console.error('Failed to initialize threads:', err);
-        // Try creating a new thread even if listing failed
         try {
           const newThread = await createNewThread();
-          setThreads([newThread.thread_id]);
+          setThreads([{ id: newThread.thread_id, name: 'New Chat' }]);
           setCurrentThreadId(newThread.thread_id);
         } catch (err2) {
           setError('Failed to connect to the backend. Make sure the server is running on localhost:8000.');
@@ -97,7 +102,8 @@ export default function App() {
   const handleNewChat = useCallback(async () => {
     try {
       const newThread = await createNewThread();
-      setThreads((prev) => [newThread.thread_id, ...prev]);
+      const newObj = { id: newThread.thread_id, name: 'New Chat' };
+      setThreads((prev) => [newObj, ...prev]);
       setCurrentThreadId(newThread.thread_id);
       setMessages([]);
       setGraphData({ nodes: [], edges: [] });
@@ -121,7 +127,7 @@ export default function App() {
       try {
         const result = await sendMessage(currentThreadId, messageText);
 
-        // Add assistant response with sources and graph entities
+        // Add assistant response
         const assistantMsg = {
           role: 'assistant',
           content: result.response,
@@ -130,7 +136,18 @@ export default function App() {
         };
         setMessages((prev) => [...prev, assistantMsg]);
 
-        // Refresh graph data after each message (new entities may have appeared)
+        // Update sidebar thread name from backend (auto-named on first message)
+        if (result.thread_name) {
+          setThreads((prev) =>
+            prev.map((t) =>
+              (t.id || t) === currentThreadId
+                ? { id: currentThreadId, name: result.thread_name }
+                : t
+            )
+          );
+        }
+
+        // Refresh graph data
         try {
           const gData = await getGraphData(currentThreadId);
           setGraphData(gData || { nodes: [], edges: [] });

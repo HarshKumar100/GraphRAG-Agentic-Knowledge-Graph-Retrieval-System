@@ -84,6 +84,7 @@ class ChatResponse(BaseModel):
     response:            str
     sources:             list = []
     graph_entities_used: list = []
+    thread_name:         str = ""
 
 class ThreadInfo(BaseModel):
     thread_id:     str
@@ -250,6 +251,15 @@ async def chat(request: ChatRequest):
     if not thread_exists(request.thread_id):
         create_thread(request.thread_id)
 
+    # Auto-rename thread from first user message (like ChatGPT / Gemini)
+    thread_info = get_thread(request.thread_id)
+    current_name = (thread_info or {}).get("name", "New Chat")
+    if current_name in ("New Chat", "", None):
+        # Use first 50 chars of the message, cleaned up
+        raw = request.message.strip()
+        auto_name = raw[:50] + ("..." if len(raw) > 50 else "")
+        rename_thread(request.thread_id, auto_name)
+
     # Persist user message immediately
     save_message(request.thread_id, "user", request.message)
 
@@ -281,6 +291,7 @@ async def chat(request: ChatRequest):
             response=ai_response,
             sources=[],
             graph_entities_used=[],
+            thread_name=(get_thread(request.thread_id) or {}).get("name", ""),
         )
 
     except Exception as e:

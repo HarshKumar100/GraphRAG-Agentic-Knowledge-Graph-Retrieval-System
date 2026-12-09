@@ -34,24 +34,29 @@ export default function Sidebar({
 
       {/* Thread list */}
       <div className="flex-1 overflow-y-auto p-2 space-y-1">
-        {threads.map((threadId) => (
-          <button
-            key={threadId}
-            onClick={() => onSelectThread(threadId)}
-            className={`w-full text-left px-3 py-2.5 rounded-lg text-sm transition-colors duration-150 flex items-center gap-2 group ${
-              threadId === currentThreadId
-                ? 'bg-gray-700 text-white'
-                : 'text-gray-400 hover:bg-gray-800 hover:text-gray-200'
-            }`}
-          >
-            <MessageSquare className="w-4 h-4 flex-shrink-0 opacity-60" />
-            <span className="truncate">
-              {threadId.length > 20
-                ? threadId.slice(0, 8) + '...' + threadId.slice(-8)
-                : threadId}
-            </span>
-          </button>
-        ))}
+        {threads.map((thread) => {
+          // Support both {id, name} objects and plain string IDs (backward compat)
+          const threadId   = thread.id   || thread;
+          const threadName = thread.name || threadId;
+          const isActive   = threadId === currentThreadId;
+
+          return (
+            <button
+              key={threadId}
+              onClick={() => onSelectThread(threadId)}
+              className={`w-full text-left px-3 py-2.5 rounded-lg text-sm transition-colors duration-150 flex items-center gap-2 group ${
+                isActive
+                  ? 'bg-gray-700 text-white'
+                  : 'text-gray-400 hover:bg-gray-800 hover:text-gray-200'
+              }`}
+            >
+              <MessageSquare className="w-4 h-4 flex-shrink-0 opacity-60" />
+              <span className="truncate">
+                {threadName}
+              </span>
+            </button>
+          );
+        })}
 
         {threads.length === 0 && (
           <p className="text-gray-600 text-sm text-center py-8">
