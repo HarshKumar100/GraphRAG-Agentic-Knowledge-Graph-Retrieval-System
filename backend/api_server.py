@@ -23,6 +23,7 @@ try:
 except Exception:
     pass
 
+import os
 import uuid
 import json
 from typing import List, Optional
@@ -64,6 +65,7 @@ app = FastAPI(title="GraphRAG Chatbot API")
 
 app.add_middleware(
     CORSMiddleware,
+    # TODO: Restrict allow_origins to your deployed Vercel frontend URL (e.g., ["https://your-app.vercel.app"])
     allow_origins=["*"],
     allow_credentials=True,
     allow_methods=["*"],
@@ -316,4 +318,5 @@ async def get_knowledge_graph(thread_id: str):
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    port = int(os.environ.get("PORT", 8000))
+    uvicorn.run(app, host="0.0.0.0", port=port)

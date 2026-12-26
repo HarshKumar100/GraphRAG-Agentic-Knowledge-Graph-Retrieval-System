@@ -6,7 +6,7 @@ langchain-openai==0.3.12
 langchain-community==0.3.21
 langgraph==0.4.1
 faiss-cpu==1.9.0
-networkx==3.4.2
+falkordb>=1.0.5
 pypdf==5.1.0
 python-multipart==0.0.19
 pydantic==2.10.6

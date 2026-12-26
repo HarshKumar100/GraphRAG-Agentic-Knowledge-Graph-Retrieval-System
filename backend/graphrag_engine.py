@@ -3,14 +3,14 @@ GraphRAG Engine — FalkorDB Knowledge Graph + FAISS Vector Store + Cloudinary P
 
 Storage Architecture:
   • PDF Files        → Cloudinary (persistent cloud storage, survives restarts)
-  • Knowledge Graph  → FalkorDB (Redis graph DB) with NetworkX in-memory fallback
+  • Knowledge Graph  → FalkorDB (Redis graph DB, persistent cloud/local)
   • Vector Store     → FAISS (rebuilt from Cloudinary on restart)
   • Index File       → cloudinary_index.json (thread_id → Cloudinary URL mapping)
 
 Restart Recovery Flow:
   1. __init__ reads cloudinary_index.json
   2. For each thread_id → downloads PDF bytes from Cloudinary
-  3. Rebuilds FAISS vector store + NetworkX/FalkorDB graph automatically
+  3. Rebuilds FAISS vector store + FalkorDB graph automatically
   4. No manual re-upload needed!
 
 FalkorDB Node schema:
@@ -34,7 +34,6 @@ import io
 import json
 import tempfile
 import hashlib
-import networkx as nx
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
@@ -147,7 +146,7 @@ class GraphRAGEngine:
     Per-thread storage:
       - Cloudinary      : PDF bytes (persistent, survives restarts)
       - FAISS           : vector store (rebuilt on startup from Cloudinary)
-      - FalkorDB/NetworkX: knowledge graph (rebuilt on startup)
+      - FalkorDB        : knowledge graph (persistent graph database)
       - JSON index file : thread_id → Cloudinary URL mapping
     """
 
@@ -198,17 +197,19 @@ class GraphRAGEngine:
                     username=falkor_username,
                     ssl=falkor_ssl,
                 )
+                # Verify connectivity immediately
+                self.falkordb.select_graph("health_check").query("RETURN 1")
                 print(f"[FalkorDB] Connected at {falkor_host}:{falkor_port}")
             except Exception as e:
                 print(f"[FalkorDB] Connection failed: {e}")
-                print("[FalkorDB] Using NetworkX in-memory fallback.")
                 self.falkordb = None
+        else:
+            print("[FalkorDB] WARNING: `falkordb` package not installed.")
 
         # --- In-memory per-thread stores ---
         self._thread_vectorstores: Dict[str, FAISS]         = {}
         self._thread_chunks:       Dict[str, List[Document]] = {}
         self._thread_metadata:     Dict[str, dict]           = {}
-        self._thread_graphs_nx:    Dict[str, Any]            = {}
 
         # --- Reload all threads from Cloudinary on startup ---
         self._reload_all_from_cloudinary()
@@ -351,7 +352,7 @@ class GraphRAGEngine:
           2. Save URL to cloudinary_index.json
           3. Build FAISS vector store from chunks
           4. Extract entities & relationships via LLM
-          5. Write graph to FalkorDB (or NetworkX fallback)
+          5. Write graph to FalkorDB
           6. Store everything in memory
 
         Returns:
@@ -450,7 +451,7 @@ class GraphRAGEngine:
                         "relation": rel.get("relation", "related_to"),
                     })
 
-            # 5. Write graph to FalkorDB or NetworkX
+            # 5. Write graph to FalkorDB
             self._write_to_graph(thread_id, entity_map, relationship_list)
 
             # 6. Store in memory
@@ -494,23 +495,9 @@ class GraphRAGEngine:
         entity_map: Dict[str, dict],
         relationship_list: List[dict],
     ) -> None:
-        """Write entities and relationships to FalkorDB (if connected) or NetworkX."""
-
-        # NetworkX fallback
+        """Write entities and relationships to FalkorDB."""
         if self.falkordb is None:
-            graph = nx.DiGraph()
-            for name, data in entity_map.items():
-                graph.add_node(
-                    name,
-                    type=data["type"],
-                    description=data["description"],
-                    chunk_indices=data["chunk_indices"],
-                )
-            for rel in relationship_list:
-                graph.add_edge(rel["source"], rel["target"], relation=rel["relation"])
-            self._thread_graphs_nx[thread_id] = graph
-            print(f"[NetworkX] Stored graph: {len(entity_map)} nodes, {len(relationship_list)} edges")
-            return
+            raise RuntimeError("FalkorDB is not connected. Check FALKORDB_* settings in .env.")
 
         # FalkorDB
         graph_name = _graph_name(thread_id)
@@ -703,19 +690,13 @@ Example response: ["Entity1", "Entity2", "Entity3"]"""
         traversal_paths     = []
 
         for entity_name in query_entities:
-            matched = (
-                self._fuzzy_node_match(g, entity_name)
-                if g is not None
-                else self._fuzzy_node_match_nx(thread_id, entity_name)
-            )
+            if g is None:
+                continue
+            matched = self._fuzzy_node_match(g, entity_name)
             if matched is None:
                 continue
             graph_entities_used.append(matched)
-            ci_set, paths = (
-                self._bfs_falkordb(g, matched, depth=graph_depth)
-                if g is not None
-                else self._bfs_nx(thread_id, matched, depth=graph_depth)
-            )
+            ci_set, paths = self._bfs_falkordb(g, matched, depth=graph_depth)
             graph_chunk_idxs.update(ci_set)
             traversal_paths.extend(paths)
 
@@ -755,53 +736,6 @@ Example response: ["Entity1", "Entity2", "Entity3"]"""
         }
 
     # -----------------------------------------------------------------------
-    # NetworkX fallback methods
-    # -----------------------------------------------------------------------
-
-    def _fuzzy_node_match_nx(self, thread_id: str, entity_name: str) -> Optional[str]:
-        """Fuzzy match entity in NetworkX graph."""
-        graph = self._thread_graphs_nx.get(thread_id)
-        if graph is None:
-            return None
-        entity_lower = entity_name.lower().strip()
-        for node in graph.nodes():
-            if node.lower().strip() == entity_lower:
-                return node
-        for node in graph.nodes():
-            if entity_lower in node.lower().strip():
-                return node
-        for node in graph.nodes():
-            if node.lower().strip() in entity_lower and len(node) > 2:
-                return node
-        return None
-
-    def _bfs_nx(self, thread_id: str, start_name: str, depth: int = 2):
-        """BFS traversal in NetworkX graph."""
-        from collections import deque
-        graph = self._thread_graphs_nx.get(thread_id)
-        if graph is None:
-            return set(), []
-        chunk_indices   = set()
-        traversal_paths = []
-        visited = {start_name}
-        queue   = deque([(start_name, 0)])
-        while queue:
-            node, d = queue.popleft()
-            node_data = graph.nodes.get(node, {})
-            chunk_indices.update(node_data.get("chunk_indices", []))
-            if d >= depth:
-                continue
-            neighbors = set(graph.successors(node)) | set(graph.predecessors(node))
-            for nb in neighbors:
-                if nb not in visited:
-                    visited.add(nb)
-                    queue.append((nb, d + 1))
-                    edge_data = graph.edges.get((node, nb), graph.edges.get((nb, node), {}))
-                    rel = edge_data.get("relation", "related_to")
-                    traversal_paths.append(f"{node} --[{rel}]--> {nb}")
-        return chunk_indices, traversal_paths
-
-    # -----------------------------------------------------------------------
     # Graph visualization
     # -----------------------------------------------------------------------
 
@@ -824,18 +758,7 @@ Example response: ["Entity1", "Entity2", "Entity3"]"""
             except Exception as e:
                 print(f"[FalkorDB] get_graph_data error: {e}")
 
-        graph = self._thread_graphs_nx.get(thread_id)
-        if graph is None:
-            return {"nodes": [], "edges": []}
-        nodes = [
-            {"id": n, "label": n, "type": d.get("type", "CONCEPT"), "description": d.get("description", "")}
-            for n, d in graph.nodes(data=True)
-        ]
-        edges = [
-            {"source": s, "target": t, "label": d.get("relation", "related_to")}
-            for s, t, d in graph.edges(data=True)
-        ]
-        return {"nodes": nodes, "edges": edges}
+        return {"nodes": [], "edges": []}
 
     # -----------------------------------------------------------------------
     # Utility
@@ -862,6 +785,5 @@ Example response: ["Entity1", "Entity2", "Entity3"]"""
         self._thread_vectorstores.pop(thread_id, None)
         self._thread_chunks.pop(thread_id, None)
         self._thread_metadata.pop(thread_id, None)
-        self._thread_graphs_nx.pop(thread_id, None)
         self._remove_from_index(thread_id)
         print(f"[GraphRAGEngine] Thread '{thread_id}' deleted.")

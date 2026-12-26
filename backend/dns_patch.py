@@ -29,7 +29,7 @@ _TARGET_HOSTS = {
     "api.groq.com",
     "api-inference.huggingface.co",
     "huggingface.co",
-    "r-6jissuruar.instance-xz4dqurui.hc-7up0crkyn.ap-south-1.aws.f2e0a955bb84.cloud",  # FalkorDB
+    "r-6jissuruar.instance-05rcefosn.hc-7up0crkyn.ap-south-1.aws.f2e0a955bb84.cloud",  # FalkorDB
 }
 
 # Cache resolved IPs so we only hit DoH once per hostname

@@ -1,0 +1,17 @@
+.env
+.env.*
+venv/
+frontend/
+__pycache__/
+*.pyc
+*.pyo
+*.pyd
+*.db
+*.db-shm
+*.db-wal
+.git/
+.gitignore
+cloudinary_index.json
+backend/cloudinary_index.json
+node_modules/
+README.md
