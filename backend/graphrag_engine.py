@@ -215,10 +215,8 @@ class GraphRAGEngine:
         # --- FalkorDB diagnostics & connection (5s timeout, max 2 retries) ---
         self.falkordb = None
         if _FALKORDB_AVAILABLE:
-            falkor_host = os.getenv("FALKORDB_HOST", "localhost")
-            falkor_port = int(os.getenv("FALKORDB_PORT", "6379"))
-            falkor_ssl  = os.getenv("FALKORDB_SSL", "false").lower() in ("true", "1", "yes")
-            self._run_falkordb_diagnostics(falkor_host, falkor_port, falkor_ssl)
+            falkor_host, falkor_port, falkor_ssl, _, _, mode_label = self._get_falkordb_config()
+            self._run_falkordb_diagnostics(falkor_host, falkor_port, falkor_ssl, mode_label)
             self._connect_falkordb(max_retries=2)
         else:
             print("[FalkorDB] WARNING: `falkordb` package not installed.")
@@ -526,10 +524,27 @@ class GraphRAGEngine:
     # -----------------------------------------------------------------------
 
     @staticmethod
-    def _run_falkordb_diagnostics(host: str, port: int, ssl_enabled: bool) -> None:
-        """Log FalkorDB config (no password) and test DNS + TCP with and without dns_patch."""
+    def _get_falkordb_config() -> tuple:
+        """
+        Return (host, port, ssl, username, password, mode_label).
+        If FALKORDB_HOST is empty or localhost/127.0.0.1, use embedded FalkorDB on 127.0.0.1:6379.
+        Otherwise use FalkorDB Cloud from FALKORDB_* env vars.
+        """
+        raw_host = (os.getenv("FALKORDB_HOST") or "").strip()
+        if raw_host in ("", "localhost", "127.0.0.1"):
+            return ("127.0.0.1", 6379, False, None, None, "EMBEDDED")
+
+        falkor_port     = int(os.getenv("FALKORDB_PORT", "6379"))
+        falkor_ssl      = os.getenv("FALKORDB_SSL", "false").lower() in ("true", "1", "yes")
+        falkor_username = os.getenv("FALKORDB_USERNAME", "") or None
+        falkor_password = os.getenv("FALKORDB_PASSWORD") or None
+        return (raw_host, falkor_port, falkor_ssl, falkor_username, falkor_password, "CLOUD")
+
+    @staticmethod
+    def _run_falkordb_diagnostics(host: str, port: int, ssl_enabled: bool, mode_label: str = "CLOUD") -> None:
+        """Log FalkorDB mode + config (no password) and test DNS + TCP with and without dns_patch."""
         print(
-            f"[FalkorDB Diag] Config: FALKORDB_HOST={host} | "
+            f"[FalkorDB Diag] Mode: {mode_label} | Config: FALKORDB_HOST={host} | "
             f"FALKORDB_PORT={port} | FALKORDB_SSL={ssl_enabled}"
         )
 
@@ -595,15 +610,13 @@ class GraphRAGEngine:
                         pass
 
     def _connect_falkordb(self, max_retries: int = 2) -> bool:
-        """Connect to FalkorDB with a 5s socket timeout and up to max_retries attempts."""
+        """Connect to FalkorDB (embedded or cloud) with a 5s socket timeout and up to max_retries attempts."""
         if not _FALKORDB_AVAILABLE:
             return False
 
-        falkor_host     = os.getenv("FALKORDB_HOST", "localhost")
-        falkor_port     = int(os.getenv("FALKORDB_PORT", "6379"))
-        falkor_password = os.getenv("FALKORDB_PASSWORD") or None
-        falkor_username = os.getenv("FALKORDB_USERNAME", "") or None
-        falkor_ssl      = os.getenv("FALKORDB_SSL", "false").lower() in ("true", "1", "yes")
+        falkor_host, falkor_port, falkor_ssl, falkor_username, falkor_password, mode_label = (
+            self._get_falkordb_config()
+        )
 
         for attempt in range(1, max_retries + 1):
             t0 = time.perf_counter()
@@ -621,14 +634,14 @@ class GraphRAGEngine:
                 elapsed_ms = (time.perf_counter() - t0) * 1000
                 self.falkordb = client
                 print(
-                    f"[FalkorDB] Connected at {falkor_host}:{falkor_port} "
+                    f"[FalkorDB] Connected ({mode_label}) at {falkor_host}:{falkor_port} "
                     f"(attempt {attempt}/{max_retries}, {elapsed_ms:.1f} ms)"
                 )
                 return True
             except Exception as e:
                 elapsed_ms = (time.perf_counter() - t0) * 1000
                 print(
-                    f"[FalkorDB] Connection attempt {attempt}/{max_retries} failed "
+                    f"[FalkorDB] Connection attempt {attempt}/{max_retries} ({mode_label}) failed "
                     f"({elapsed_ms:.1f} ms): {type(e).__name__}: {e}"
                 )
                 self.falkordb = None
