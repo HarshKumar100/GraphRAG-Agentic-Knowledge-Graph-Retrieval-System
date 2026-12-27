@@ -1,8 +1,13 @@
 import axios from 'axios';
 
-// Axios instance — baseURL is empty because Vite dev server proxies /api to the backend
+// Single shared backend URL config:
+// Uses VITE_API_URL on Vercel/production, falls back to http://localhost:8000 for local dev.
+export const API_BASE_URL = (
+  import.meta.env.VITE_API_URL || 'http://localhost:8000'
+).replace(/\/+$/, '');
+
 const api = axios.create({
-  baseURL: '',
+  baseURL: API_BASE_URL,
   headers: {
     'Content-Type': 'application/json',
   },

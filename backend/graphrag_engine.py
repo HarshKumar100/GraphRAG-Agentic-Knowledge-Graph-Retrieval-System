@@ -33,6 +33,8 @@ import os
 import io
 import re
 import json
+import time
+import socket
 import tempfile
 import hashlib
 from pathlib import Path
@@ -210,28 +212,14 @@ class GraphRAGEngine:
         else:
             print("[Cloudinary] WARNING: `cloudinary` package not installed — PDF persistence disabled.")
 
-        # --- FalkorDB connection ---
+        # --- FalkorDB diagnostics & connection (5s timeout, max 2 retries) ---
         self.falkordb = None
         if _FALKORDB_AVAILABLE:
-            falkor_host     = os.getenv("FALKORDB_HOST", "localhost")
-            falkor_port     = int(os.getenv("FALKORDB_PORT", "6379"))
-            falkor_password = os.getenv("FALKORDB_PASSWORD") or None
-            falkor_username = os.getenv("FALKORDB_USERNAME", "") or None
-            falkor_ssl      = os.getenv("FALKORDB_SSL", "false").lower() in ("true", "1", "yes")
-            try:
-                self.falkordb = FalkorDB(
-                    host=falkor_host,
-                    port=falkor_port,
-                    password=falkor_password,
-                    username=falkor_username,
-                    ssl=falkor_ssl,
-                )
-                # Verify connectivity immediately
-                self.falkordb.select_graph("health_check").query("RETURN 1")
-                print(f"[FalkorDB] Connected at {falkor_host}:{falkor_port}")
-            except Exception as e:
-                print(f"[FalkorDB] Connection failed: {e}")
-                self.falkordb = None
+            falkor_host = os.getenv("FALKORDB_HOST", "localhost")
+            falkor_port = int(os.getenv("FALKORDB_PORT", "6379"))
+            falkor_ssl  = os.getenv("FALKORDB_SSL", "false").lower() in ("true", "1", "yes")
+            self._run_falkordb_diagnostics(falkor_host, falkor_port, falkor_ssl)
+            self._connect_falkordb(max_retries=2)
         else:
             print("[FalkorDB] WARNING: `falkordb` package not installed.")
 
@@ -534,6 +522,120 @@ class GraphRAGEngine:
                 pass
 
     # -----------------------------------------------------------------------
+    # FalkorDB diagnostics & resilient connection
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _run_falkordb_diagnostics(host: str, port: int, ssl_enabled: bool) -> None:
+        """Log FalkorDB config (no password) and test DNS + TCP with and without dns_patch."""
+        print(
+            f"[FalkorDB Diag] Config: FALKORDB_HOST={host} | "
+            f"FALKORDB_PORT={port} | FALKORDB_SSL={ssl_enabled}"
+        )
+
+        # Retrieve original (unpatched) getaddrinfo if dns_patch is loaded
+        orig_getaddrinfo = socket.getaddrinfo
+        try:
+            import dns_patch as _dp
+            orig_getaddrinfo = getattr(_dp, "_original_getaddrinfo", socket.getaddrinfo)
+        except ImportError:
+            try:
+                from backend import dns_patch as _dp
+                orig_getaddrinfo = getattr(_dp, "_original_getaddrinfo", socket.getaddrinfo)
+            except ImportError:
+                pass
+
+        for label, resolver_fn in (
+            ("WITH DNS PATCH", socket.getaddrinfo),
+            ("WITHOUT DNS PATCH", orig_getaddrinfo),
+        ):
+            resolved_ips: List[str] = []
+            t_dns = time.perf_counter()
+            try:
+                infos = resolver_fn(host, port, 0, socket.SOCK_STREAM)
+                dns_ms = (time.perf_counter() - t_dns) * 1000
+                resolved_ips = list(dict.fromkeys(info[4][0] for info in infos if info and info[4]))
+                print(
+                    f"[FalkorDB Diag] [{label}] DNS OK: {host} -> {resolved_ips} "
+                    f"({dns_ms:.1f} ms)"
+                )
+            except Exception as e:
+                dns_ms = (time.perf_counter() - t_dns) * 1000
+                print(
+                    f"[FalkorDB Diag] [{label}] DNS FAILED ({dns_ms:.1f} ms): "
+                    f"{type(e).__name__}: {e}"
+                )
+                continue
+
+            # Raw TCP connect test (5s timeout) using first resolved IP
+            target_ip = resolved_ips[0] if resolved_ips else host
+            t_tcp = time.perf_counter()
+            sock = None
+            try:
+                family = socket.AF_INET6 if ":" in target_ip else socket.AF_INET
+                sock = socket.socket(family, socket.SOCK_STREAM)
+                sock.settimeout(5.0)
+                sock.connect((target_ip, port))
+                tcp_ms = (time.perf_counter() - t_tcp) * 1000
+                print(
+                    f"[FalkorDB Diag] [{label}] TCP OK: {target_ip}:{port} "
+                    f"({tcp_ms:.1f} ms)"
+                )
+            except Exception as e:
+                tcp_ms = (time.perf_counter() - t_tcp) * 1000
+                print(
+                    f"[FalkorDB Diag] [{label}] TCP FAILED to {target_ip}:{port} "
+                    f"({tcp_ms:.1f} ms): {type(e).__name__}: {e}"
+                )
+            finally:
+                if sock is not None:
+                    try:
+                        sock.close()
+                    except Exception:
+                        pass
+
+    def _connect_falkordb(self, max_retries: int = 2) -> bool:
+        """Connect to FalkorDB with a 5s socket timeout and up to max_retries attempts."""
+        if not _FALKORDB_AVAILABLE:
+            return False
+
+        falkor_host     = os.getenv("FALKORDB_HOST", "localhost")
+        falkor_port     = int(os.getenv("FALKORDB_PORT", "6379"))
+        falkor_password = os.getenv("FALKORDB_PASSWORD") or None
+        falkor_username = os.getenv("FALKORDB_USERNAME", "") or None
+        falkor_ssl      = os.getenv("FALKORDB_SSL", "false").lower() in ("true", "1", "yes")
+
+        for attempt in range(1, max_retries + 1):
+            t0 = time.perf_counter()
+            try:
+                client = FalkorDB(
+                    host=falkor_host,
+                    port=falkor_port,
+                    password=falkor_password,
+                    username=falkor_username,
+                    ssl=falkor_ssl,
+                    socket_connect_timeout=5,
+                    socket_timeout=5,
+                )
+                client.select_graph("health_check").query("RETURN 1")
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                self.falkordb = client
+                print(
+                    f"[FalkorDB] Connected at {falkor_host}:{falkor_port} "
+                    f"(attempt {attempt}/{max_retries}, {elapsed_ms:.1f} ms)"
+                )
+                return True
+            except Exception as e:
+                elapsed_ms = (time.perf_counter() - t0) * 1000
+                print(
+                    f"[FalkorDB] Connection attempt {attempt}/{max_retries} failed "
+                    f"({elapsed_ms:.1f} ms): {type(e).__name__}: {e}"
+                )
+                self.falkordb = None
+
+        return False
+
+    # -----------------------------------------------------------------------
     # Graph write helpers
     # -----------------------------------------------------------------------
 
@@ -545,7 +647,9 @@ class GraphRAGEngine:
     ) -> None:
         """Write entities and relationships to FalkorDB."""
         if self.falkordb is None:
-            raise RuntimeError("FalkorDB is not connected. Check FALKORDB_* settings in .env.")
+            self._connect_falkordb(max_retries=2)
+        if self.falkordb is None:
+            raise RuntimeError("FalkorDB is not connected. Check FALKORDB_* settings and network reachability.")
 
         # FalkorDB
         graph_name = _graph_name(thread_id)
@@ -938,7 +1042,9 @@ Example response: ["Entity1", "Entity2", "Entity3"]"""
         vectorstore = self._thread_vectorstores[thread_id]
         chunks      = self._thread_chunks.get(thread_id, [])
 
-        # Set up graph handle
+        # Set up graph handle (lazy reconnect if FalkorDB was down at startup)
+        if self.falkordb is None:
+            self._connect_falkordb(max_retries=2)
         g = None
         if self.falkordb is not None:
             g = self.falkordb.select_graph(_graph_name(thread_id))
@@ -1016,6 +1122,8 @@ Example response: ["Entity1", "Entity2", "Entity3"]"""
 
     def get_graph_data(self, thread_id: str) -> dict:
         """Return knowledge graph as JSON for frontend visualization."""
+        if self.falkordb is None:
+            self._connect_falkordb(max_retries=2)
         if self.falkordb is not None:
             try:
                 g           = self.falkordb.select_graph(_graph_name(thread_id))

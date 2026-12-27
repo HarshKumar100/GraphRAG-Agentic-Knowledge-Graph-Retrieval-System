@@ -24,13 +24,13 @@ _DOH_URLS = [
     "https://1.0.0.1/dns-query",   # Cloudflare secondary
 ]
 
-# Hosts we always want to resolve through Cloudflare
+# Hosts we resolve through Cloudflare DoH only if system DNS fails
+# NOTE: FalkorDB host is intentionally excluded so cloud/database DNS is never altered.
 _TARGET_HOSTS = {
     "api.groq.com",
     "api-inference.huggingface.co",
     "router.huggingface.co",
     "huggingface.co",
-    "r-6jissuruar.instance-05rcefosn.hc-7up0crkyn.ap-south-1.aws.f2e0a955bb84.cloud",  # FalkorDB
 }
 
 # Cache resolved IPs so we only hit DoH once per hostname
