@@ -28,6 +28,7 @@ _DOH_URLS = [
 _TARGET_HOSTS = {
     "api.groq.com",
     "api-inference.huggingface.co",
+    "router.huggingface.co",
     "huggingface.co",
     "r-6jissuruar.instance-05rcefosn.hc-7up0crkyn.ap-south-1.aws.f2e0a955bb84.cloud",  # FalkorDB
 }
@@ -79,28 +80,23 @@ def _doh_resolve(hostname: str) -> str | None:
 def _patched_getaddrinfo(host, port, family=0, socktype=0, proto=0, flags=0):
     """
     Replacement for socket.getaddrinfo.
-    For target hosts that may fail on the system DNS, resolve via Cloudflare DoH.
-    For everything else, use the original resolver.
+    Tries system DNS first (fast on cloud servers).
+    If system DNS fails for target hosts, falls back to Cloudflare DoH.
     """
-    # Only intercept hosts known to have DNS issues
-    if isinstance(host, str) and host in _TARGET_HOSTS:
-        with _lock:
-            if host not in _cache:
-                ip = _doh_resolve(host)
-                if ip:
-                    _cache[host] = ip
-            cached_ip = _cache.get(host)
+    try:
+        return _original_getaddrinfo(host, port, family, socktype, proto, flags)
+    except socket.gaierror:
+        if isinstance(host, str) and host in _TARGET_HOSTS:
+            with _lock:
+                if host not in _cache:
+                    ip = _doh_resolve(host)
+                    if ip:
+                        _cache[host] = ip
+                cached_ip = _cache.get(host)
 
-        if cached_ip:
-            # Return a synthetic addrinfo list using the resolved IP
-            # We mimic what the original would return for a successful lookup
-            try:
+            if cached_ip:
                 return _original_getaddrinfo(cached_ip, port, family, socktype, proto, flags)
-            except Exception:
-                pass  # fall through to original
-
-    # Default: use system DNS
-    return _original_getaddrinfo(host, port, family, socktype, proto, flags)
+        raise
 
 
 # ---------------------------------------------------------------------------

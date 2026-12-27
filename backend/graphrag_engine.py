@@ -31,6 +31,7 @@ except ImportError:
 
 import os
 import io
+import re
 import json
 import tempfile
 import hashlib
@@ -55,11 +56,43 @@ try:
 except ImportError:
     _CLOUDINARY_AVAILABLE = False
 
-from langchain_huggingface import HuggingFaceEmbeddings
 from langchain_community.vectorstores import FAISS
 from langchain_community.document_loaders import PyPDFLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
+
+# ---------------------------------------------------------------------------
+# FastEmbed ONNX Embeddings (lightweight local ONNX, 384-dim, <512 MB RAM)
+# ---------------------------------------------------------------------------
+class FastEmbedEmbeddings(Embeddings):
+    """Lightweight local ONNX embeddings via FastEmbed (no PyTorch, no API key)."""
+
+    def __init__(self, model_name: str = "sentence-transformers/all-MiniLM-L6-v2"):
+        self.model_name = model_name
+        self._model = None
+
+    def _get_model(self):
+        if self._model is None:
+            os.environ.setdefault("OMP_NUM_THREADS", "1")
+            os.environ.setdefault("MKL_NUM_THREADS", "1")
+            os.environ.setdefault("TOKENIZERS_PARALLELISM", "false")
+            from fastembed import TextEmbedding
+
+            print(f"[FastEmbed] Loading ONNX model '{self.model_name}' (threads=1)...")
+            self._model = TextEmbedding(model_name=self.model_name, threads=1)
+            print("[FastEmbed] ONNX model ready.")
+        return self._model
+
+    def embed_documents(self, texts: List[str]) -> List[List[float]]:
+        if not texts:
+            return []
+        model = self._get_model()
+        return [list(map(float, v)) for v in model.embed(texts, batch_size=16)]
+
+    def embed_query(self, text: str) -> List[float]:
+        model = self._get_model()
+        return list(map(float, next(iter(model.embed([text])))))
 
 # ---------------------------------------------------------------------------
 # Groq LLM caller (used for entity extraction — OpenAI-compatible API)
@@ -151,15 +184,11 @@ class GraphRAGEngine:
     """
 
     def __init__(self):
-        """Initialize all components. Groq LLM used for entity extraction."""
+        """Initialize all components. Embeddings are lazy-loaded on first PDF use for fast startup."""
         load_dotenv()
 
-        # --- Embeddings (local, no API key needed) ---
-        print("[GraphRAGEngine] Loading sentence-transformers embeddings...")
-        self.embeddings = HuggingFaceEmbeddings(
-            model_name="sentence-transformers/all-MiniLM-L6-v2"
-        )
-        print("[GraphRAGEngine] Embeddings ready.")
+        # --- Embeddings (lazy-loaded on first use so server binds port immediately) ---
+        self._embeddings = None
 
         # --- Cloudinary configuration ---
         self._cloudinary_ok = False
@@ -213,6 +242,25 @@ class GraphRAGEngine:
 
         # --- Reload all threads from Cloudinary on startup ---
         self._reload_all_from_cloudinary()
+
+    @property
+    def embeddings(self):
+        """Return shared embeddings instance (FastEmbed ONNX by default, or local sentence-transformers if USE_LOCAL_EMBEDDINGS=true)."""
+        if self._embeddings is None:
+            use_local = os.getenv("USE_LOCAL_EMBEDDINGS", "false").lower() in ("true", "1", "yes")
+            if use_local:
+                from langchain_huggingface import HuggingFaceEmbeddings
+                print("[GraphRAGEngine] Loading local embeddings (USE_LOCAL_EMBEDDINGS=true)...")
+                self._embeddings = HuggingFaceEmbeddings(
+                    model_name="sentence-transformers/all-MiniLM-L6-v2"
+                )
+            else:
+                print("[GraphRAGEngine] Initializing FastEmbed ONNX embeddings (lazy)...")
+                self._embeddings = FastEmbedEmbeddings(
+                    model_name="sentence-transformers/all-MiniLM-L6-v2"
+                )
+            print("[GraphRAGEngine] Embeddings ready.")
+        return self._embeddings
 
     # -----------------------------------------------------------------------
     # Cloudinary Index helpers (persist thread → URL mapping to JSON)
@@ -538,6 +586,202 @@ class GraphRAGEngine:
     # LLM-based extraction helpers
     # -----------------------------------------------------------------------
 
+    # -----------------------------------------------------------------------
+    # Robust JSON parsing & repair helpers
+    # -----------------------------------------------------------------------
+
+    @staticmethod
+    def _strip_and_extract_json(text: str, expect_array: bool = False) -> str:
+        """Strip markdown fences, extract JSON substring, and remove trailing commas."""
+        cleaned = text.strip()
+        # Remove markdown code fences (```json ... ``` or ``` ... ```)
+        fence_match = re.search(r"```(?:json)?\s*\n?(.*?)```", cleaned, re.DOTALL | re.IGNORECASE)
+        if fence_match:
+            cleaned = fence_match.group(1).strip()
+        elif cleaned.startswith("```"):
+            lines = [l for l in cleaned.splitlines() if not l.strip().startswith("```")]
+            cleaned = "\n".join(lines).strip()
+
+        open_ch, close_ch = ("[", "]") if expect_array else ("{", "}")
+        start = cleaned.find(open_ch)
+        if start != -1:
+            end = cleaned.rfind(close_ch)
+            if end > start:
+                cleaned = cleaned[start : end + 1]
+            else:
+                # Truncated before closing bracket
+                cleaned = cleaned[start:]
+
+        # Remove trailing commas before } or ]
+        cleaned = re.sub(r",\s*([\]}])", r"\1", cleaned)
+        return cleaned
+
+    @staticmethod
+    def _repair_truncated_json(text: str) -> Optional[Any]:
+        """Attempt to repair truncated JSON by closing open strings, arrays, and objects."""
+        s = text.strip()
+        if not s:
+            return None
+
+        # Walk string to track quote state and bracket stack
+        in_str = False
+        escaped = False
+        stack: List[str] = []
+        for ch in s:
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_str:
+                escaped = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+            elif not in_str:
+                if ch in ("{", "["):
+                    stack.append("}" if ch == "{" else "]")
+                elif ch in ("}", "]") and stack and stack[-1] == ch:
+                    stack.pop()
+
+        repaired = s
+        if escaped:
+            repaired = repaired[:-1]
+        if in_str:
+            repaired += '"'
+
+        # Strip dangling trailing comma or colon before closing
+        repaired = re.sub(r"[,:\s]+$", "", repaired)
+        repaired = re.sub(r",\s*([\]}])", r"\1", repaired)
+
+        # If dangling key without value like {"entities": [{"name": "X"
+        # close remaining brackets in reverse order
+        candidate = repaired + "".join(reversed(stack))
+        candidate = re.sub(r",\s*([\]}])", r"\1", candidate)
+        try:
+            return json.loads(candidate)
+        except Exception:
+            pass
+
+        # Fallback: trim back to last complete comma-separated item and close brackets
+        last_comma = repaired.rfind(",")
+        if last_comma > 0:
+            trimmed = repaired[:last_comma]
+            stack2: List[str] = []
+            in_s = False
+            esc = False
+            for ch in trimmed:
+                if esc:
+                    esc = False
+                    continue
+                if ch == "\\" and in_s:
+                    esc = True
+                    continue
+                if ch == '"':
+                    in_s = not in_s
+                elif not in_s:
+                    if ch in ("{", "["):
+                        stack2.append("}" if ch == "{" else "]")
+                    elif ch in ("}", "]") and stack2 and stack2[-1] == ch:
+                        stack2.pop()
+            candidate2 = re.sub(r",\s*([\]}])", r"\1", trimmed + "".join(reversed(stack2)))
+            try:
+                return json.loads(candidate2)
+            except Exception:
+                pass
+        return None
+
+    @staticmethod
+    def _salvage_entity_objects(text: str) -> Optional[dict]:
+        """Salvage complete entity and relationship JSON objects from a partial response."""
+        entities: List[dict] = []
+        relationships: List[dict] = []
+
+        # Extract every balanced {...} object
+        objs: List[dict] = []
+        depth = 0
+        start_idx = -1
+        in_str = False
+        escaped = False
+        for idx, ch in enumerate(text):
+            if escaped:
+                escaped = False
+                continue
+            if ch == "\\" and in_str:
+                escaped = True
+                continue
+            if ch == '"':
+                in_str = not in_str
+            elif not in_str:
+                if ch == "{":
+                    if depth == 0:
+                        start_idx = idx
+                    depth += 1
+                elif ch == "}" and depth > 0:
+                    depth -= 1
+                    if depth == 0 and start_idx != -1:
+                        snippet = re.sub(r",\s*([\]}])", r"\1", text[start_idx : idx + 1])
+                        try:
+                            parsed = json.loads(snippet)
+                            if isinstance(parsed, dict):
+                                objs.append(parsed)
+                        except Exception:
+                            pass
+                        start_idx = -1
+
+        for obj in objs:
+            if "entities" in obj or "relationships" in obj:
+                continue
+            if "name" in obj:
+                entities.append(obj)
+            elif "source" in obj and "target" in obj:
+                relationships.append(obj)
+
+        if entities or relationships:
+            return {"entities": entities, "relationships": relationships}
+        return None
+
+    def _parse_entity_json(self, raw_text: str) -> Optional[dict]:
+        """Parse entity/relationship JSON with fence stripping, repair, and object salvaging."""
+        extracted = self._strip_and_extract_json(raw_text, expect_array=False)
+        try:
+            data = json.loads(extracted)
+            if isinstance(data, dict):
+                return {
+                    "entities":      data.get("entities", []) or [],
+                    "relationships": data.get("relationships", []) or [],
+                }
+        except Exception:
+            pass
+
+        repaired = self._repair_truncated_json(extracted)
+        if isinstance(repaired, dict):
+            return {
+                "entities":      repaired.get("entities", []) or [],
+                "relationships": repaired.get("relationships", []) or [],
+            }
+
+        salvaged = self._salvage_entity_objects(extracted)
+        if salvaged is not None:
+            print(
+                f"[EntityExtract] Salvaged {len(salvaged['entities'])} entities, "
+                f"{len(salvaged['relationships'])} relationships from partial JSON"
+            )
+            return salvaged
+        return None
+
+    def _parse_json_array(self, raw_text: str) -> List[str]:
+        """Parse a JSON array of strings with fence stripping and repair."""
+        extracted = self._strip_and_extract_json(raw_text, expect_array=True)
+        try:
+            data = json.loads(extracted)
+            if isinstance(data, list):
+                return [str(e) for e in data if str(e).strip()]
+        except Exception:
+            pass
+        repaired = self._repair_truncated_json(extracted)
+        if isinstance(repaired, list):
+            return [str(e) for e in repaired if str(e).strip()]
+        return []
+
     def _extract_entities_from_chunk(self, chunk_text: str, chunk_index: int) -> dict:
         """Extract entities and relationships from a text chunk using Groq LLM."""
         prompt = f"""You are an expert at extracting structured knowledge from text.
@@ -546,7 +790,12 @@ Given the following text chunk, extract all important entities and relationships
 Text:
 {chunk_text}
 
-Respond ONLY with valid JSON (no markdown, no explanation):
+Rules:
+- Respond with STRICT valid JSON ONLY.
+- No markdown code fences, no explanation text, no trailing commas.
+- Keep descriptions concise (under 15 words).
+
+Required JSON format:
 {{
   "entities": [
     {{"name": "entity name", "type": "CONCEPT|PERSON|POLICY|DEPARTMENT|PROCESS|ROLE|DOCUMENT|EVENT", "description": "brief description"}}
@@ -555,38 +804,60 @@ Respond ONLY with valid JSON (no markdown, no explanation):
     {{"source": "Entity1 name", "target": "Entity2 name", "relation": "describes the relationship"}}
   ]
 }}"""
+        raw_response = ""
         try:
-            response_text = _groq_call(prompt, max_tokens=512)
-            if response_text.startswith("```"):
-                lines = [l for l in response_text.split("\n") if not l.strip().startswith("```")]
-                response_text = "\n".join(lines)
-            result = json.loads(response_text)
-            return {
-                "entities":      result.get("entities", []),
-                "relationships": result.get("relationships", []),
-            }
+            raw_response = _groq_call(prompt, max_tokens=2048)
+            parsed = self._parse_entity_json(raw_response)
+            if parsed is not None:
+                return parsed
+
+            print(
+                f"[EntityExtract] chunk {chunk_index} JSON parse failed. "
+                f"Raw response (first 2000 chars):\n{raw_response[:2000]}"
+            )
+
+            # Retry once with a correction prompt
+            correction_prompt = f"""Your previous output was invalid or truncated JSON and could not be parsed.
+Return STRICT valid JSON ONLY for the text below — shorter if needed (at most 8 entities and 8 relationships, short descriptions, no markdown, no explanation, no trailing commas).
+
+Text:
+{chunk_text}
+
+Required JSON format:
+{{
+  "entities": [{{"name": "entity name", "type": "CONCEPT", "description": "brief"}}],
+  "relationships": [{{"source": "Entity1", "target": "Entity2", "relation": "relation"}}]
+}}"""
+            retry_response = _groq_call(correction_prompt, max_tokens=2048)
+            parsed_retry = self._parse_entity_json(retry_response)
+            if parsed_retry is not None:
+                print(f"[EntityExtract] chunk {chunk_index} succeeded on retry.")
+                return parsed_retry
+
+            print(
+                f"[EntityExtract] chunk {chunk_index} failed after retry. "
+                f"Retry raw response (first 2000 chars):\n{retry_response[:2000]}"
+            )
+            return {"entities": [], "relationships": []}
         except Exception as e:
-            print(f"[EntityExtract] chunk {chunk_index} failed: {e}")
+            print(f"[EntityExtract] chunk {chunk_index} failed with exception: {e}")
+            if raw_response:
+                print(f"[EntityExtract] chunk {chunk_index} raw response (first 2000 chars):\n{raw_response[:2000]}")
             return {"entities": [], "relationships": []}
 
     def _extract_query_entities(self, query: str) -> List[str]:
         """Extract key entity names from the user query using Groq LLM."""
         prompt = f"""Extract the key entity names from the following query.
-Return ONLY a JSON array of strings (no markdown, no explanation).
+Return ONLY a strict JSON array of strings (no markdown, no explanation, no trailing commas).
 
 Query: {query}
 
 Example response: ["Entity1", "Entity2", "Entity3"]"""
         try:
-            response_text = _groq_call(prompt, max_tokens=100)
-            if response_text.startswith("```"):
-                lines = [l for l in response_text.split("\n") if not l.strip().startswith("```")]
-                response_text = "\n".join(lines)
-            entities = json.loads(response_text)
-            if isinstance(entities, list):
-                return [str(e) for e in entities]
-            return []
-        except Exception:
+            response_text = _groq_call(prompt, max_tokens=512)
+            return self._parse_json_array(response_text)
+        except Exception as e:
+            print(f"[QueryEntityExtract] failed: {e}")
             return []
 
     # -----------------------------------------------------------------------
@@ -727,6 +998,10 @@ Example response: ["Entity1", "Entity2", "Entity3"]"""
                     })
 
         context = "\n\n---\n\n".join(s["content"] for s in sources)
+        print(
+            f"[GraphRAG] Graph entities used: {graph_entities_used} | "
+            f"Traversal paths: {len(traversal_paths)} | Sources: {len(sources)}"
+        )
         return {
             "found":               bool(context.strip()),
             "context":             context,
